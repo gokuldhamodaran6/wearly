@@ -114,6 +114,51 @@
       im.onerror = () => { URL.revokeObjectURL(u); res(file); }; im.src = u; });
   }
 
+  /* ---------- on-device clothing detector (used where no AI service is connected) ----------
+     An open clothes-segmentation model runs in the browser and labels each region of the photo (top, trousers, dress, shoes ...).
+     Each region becomes a cut-out of that piece on white, with its type and colour. Nothing is uploaded. */
+  const SEG_LIB = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@4.3.2';
+  const SEG_MODEL = 'Xenova/segformer_b2_clothes';
+  const SEG_MAP = { 'upper-clothes': ['T-shirts', 'top'], 'pants': ['Trousers', 'trousers'], 'skirt': ['Skirts', 'skirt'], 'dress': ['Dresses', 'dress'], 'hat': ['Hats and caps', 'hat'], 'belt': ['Belts', 'belt'], 'bag': ['Bags', 'bag'], 'scarf': ['Shawls and scarves', 'scarf'], 'left-shoe': ['Shoes', 'shoes'], 'right-shoe': ['Shoes', 'shoes'] };
+  let segmenter = null;
+  const localDetectOk = () => !(window.claude && window.claude.use) && typeof WebAssembly === 'object';
+  async function loadSegmenter(onStep) {
+    if (window.__wearlySegmenter) return window.__wearlySegmenter;            /* test hook */
+    if (!segmenter) segmenter = (async () => { const lib = await import(SEG_LIB); onStep('Downloading the clothing detector. This happens once and can take a minute.');
+      return lib.pipeline('image-segmentation', SEG_MODEL); })().catch((e) => { segmenter = null; throw e; });
+    return segmenter;
+  }
+  async function localScan(file, onStep) {
+    const small = await W.img.resize(file, 768); const url = URL.createObjectURL(small);
+    try {
+      const im = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = url; });
+      const seg = await loadSegmenter(onStep); onStep('Finding each piece in the photo');
+      const out = await seg(url); const w = im.naturalWidth, hh = im.naturalHeight;
+      const base = document.createElement('canvas'); base.width = w; base.height = hh; const bx = base.getContext('2d'); bx.drawImage(im, 0, 0); const src = bx.getImageData(0, 0, w, hh).data;
+      const groups = {};                                                   /* category -> merged mask (left and right shoe become one piece) */
+      (out || []).forEach((r) => { const key = String(r.label || '').toLowerCase(); const map = SEG_MAP[key]; const m = r.mask; if (!map || !m || !m.data) return;
+        const ch = m.channels || 1, mw = m.width, mh = m.height; const g = groups[map[0]] || (groups[map[0]] = { cat: map[0], word: map[1], mask: new Uint8Array(w * hh) });
+        for (let y = 0; y < hh; y++) { const my = Math.min(mh - 1, Math.floor(y * mh / hh)); for (let x = 0; x < w; x++) { const mx = Math.min(mw - 1, Math.floor(x * mw / w)); if (m.data[(my * mw + mx) * ch] > 127) g.mask[y * w + x] = 1; } } });
+      const pieces = [];
+      for (const k of Object.keys(groups)) { const g = groups[k]; let n = 0, r = 0, gg = 0, b = 0, x0 = w, y0 = hh, x1 = 0, y1 = 0;
+        for (let i = 0; i < w * hh; i++) { if (!g.mask[i]) continue; n++; r += src[i * 4]; gg += src[i * 4 + 1]; b += src[i * 4 + 2]; const x = i % w, y = (i - x) / w; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+        if (n < w * hh * 0.012) continue;                                  /* too small to be a real piece */
+        const hex = '#' + [r, gg, b].map((v) => Math.round(v / n).toString(16).padStart(2, '0')).join(''); const colour = nearestName(hex);
+        const pad = Math.round(Math.max(x1 - x0, y1 - y0) * 0.06); const cw = x1 - x0 + 1 + pad * 2, chh = y1 - y0 + 1 + pad * 2;
+        const c = document.createElement('canvas'); c.width = cw; c.height = chh; const cx = c.getContext('2d'); cx.fillStyle = '#FFFFFF'; cx.fillRect(0, 0, cw, chh);
+        const cut = cx.createImageData(x1 - x0 + 1, y1 - y0 + 1);
+        for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) { const i = y * w + x, o = ((y - y0) * (x1 - x0 + 1) + (x - x0)) * 4; const on = g.mask[i]; cut.data[o] = on ? src[i * 4] : 255; cut.data[o + 1] = on ? src[i * 4 + 1] : 255; cut.data[o + 2] = on ? src[i * 4 + 2] : 255; cut.data[o + 3] = 255; }
+        cx.putImageData(cut, pad, pad);
+        const blob = await new Promise((res) => c.toBlob(res, 'image/jpeg', 0.92)); if (!blob) continue; let crop; try { crop = new File([blob], g.word + '.jpg', { type: 'image/jpeg' }); } catch (e) { crop = blob; }
+        pieces.push({ name: (colour ? colour + ' ' : '') + g.word, category: g.cat, color: colour || '', colorHex: hex, pattern: '', fabric: '', season: [], occasion: [], box: null, matchId: null, crop, area: n }); }
+      pieces.sort((a, b) => b.area - a.area);
+      /* a piece of the same type and nearly the same colour already in the closet counts as a likely match */
+      const rgb = (h6) => [1, 3, 5].map((i) => parseInt(h6.slice(i, i + 2), 16));
+      pieces.forEach((p) => { const a = rgb(p.colorHex); let best = null, bd = 70; W.model.items().forEach((it) => { if (it.category !== p.category || !/^#[0-9a-fA-F]{6}$/.test(it.colorHex || '')) return; const q = rgb(it.colorHex); const d = Math.abs(a[0] - q[0]) + Math.abs(a[1] - q[1]) + Math.abs(a[2] - q[2]); if (d < bd) { bd = d; best = it.id; } }); p.matchId = best; });
+      return pieces;
+    } finally { URL.revokeObjectURL(url); }
+  }
+
   W.views.add = {
     render(root, params) {
       addStyles();
@@ -140,6 +185,7 @@
         zone, pickMsg,
         h('p', { class: 'muted small' }, canSee
           ? 'Each photo you add here is sent to an AI service to find every piece in it and check it against your closet. Pieces you already own are shown with their match. New pieces are added to your closet automatically with their type; you can undo or edit each one.'
+          : localDetectOk() ? 'Each photo you add is checked on this device: the app finds each piece, cuts it out, and adds it to your closet with its type and colour. The first photo downloads the detector, which can take a minute.'
           : 'Automatic details are not available here. Wearly picks the main colour from each photo and you fill in the rest.'));
 
       const queueTitle = h('h2', {});
@@ -197,7 +243,7 @@
         for (const f of files) {
           const ok = await readable(f);
           if (!alive) return;
-          if (ok) { if (canSee) scanPhoto(f); else addDraft(f); } else bad.push(String((f && f.name) || 'A file').slice(0, 60));
+          if (ok) { if (canSee || localDetectOk()) scanPhoto(f); else addDraft(f); } else bad.push(String((f && f.name) || 'A file').slice(0, 60));
         }
         if (bad.length) pickMsg.textContent = (bad.length === 1 ? bad[0] + ' is not an image the app can read, so no item was made for it.'
           : bad.length + ' files are not images the app can read, so no items were made for them: ' + bad.join(', ') + '.') + ' Use a JPG or PNG photo, or add the item without a photo.';
@@ -207,18 +253,19 @@
       async function scanPhoto(file) {
         const card = h('div', { class: 'card' }, W.ui.spinner('Looking at ' + String(file.name || 'your photo').slice(0, 50) + ': finding each piece and checking your closet'));
         found.appendChild(card);
-        let list = null;
-        try { const closet = W.model.items({ includeWishlist: false }).slice(0, 250).map((i) => ({ id: i.id, name: i.name, category: i.category, color: i.color || '', pattern: i.pattern || '' }));
-          list = cleanScan(await W.ai.json(scanPrompt(closet), { images: [await W.img.resize(file, 1100)] })); } catch (e) { console.error(e); }
+        let list = null; const onDevice = !canSee;
+        try { if (onDevice) list = await localScan(file, (t) => { if (alive) { card.textContent = ''; card.appendChild(W.ui.spinner(t)); } });
+          else { const closet = W.model.items({ includeWishlist: false }).slice(0, 250).map((i) => ({ id: i.id, name: i.name, category: i.category, color: i.color || '', pattern: i.pattern || '' }));
+            list = cleanScan(await W.ai.json(scanPrompt(closet), { images: [await W.img.resize(file, 1100)] })); } } catch (e) { console.error(e); }
         if (!alive) return;
         if (!list) { card.remove(); const d = addDraft(file); setStatus(d, 'err', 'The photo could not be checked automatically. Fill in the details yourself, or press "Fill details from photo".'); return; }
         if (!list.length) { card.textContent = ''; card.appendChild(h('p', {}, 'Nothing wearable was found in ' + String(file.name || 'this photo').slice(0, 50) + '.')); card.appendChild(h('div', { class: 'row' }, W.ui.btn('Add it anyway', () => { card.remove(); addDraft(file); }), W.ui.btn('Dismiss', () => card.remove()))); return; }
         const matched = [], fresh = [];
-        for (const g of list) { const it = g.matchId && W.store.get('items', g.matchId); const crop = await cropFile(file, list.length > 1 || g.box ? g.box : null, (g.name || 'item').replace(/[^A-Za-z0-9 _-]/g, '').slice(0, 40) || 'item');
+        for (const g of list) { const it = g.matchId && W.store.get('items', g.matchId); const crop = g.crop || await cropFile(file, list.length > 1 || g.box ? g.box : null, (g.name || 'item').replace(/[^A-Za-z0-9 _-]/g, '').slice(0, 40) || 'item');
           if (!alive) return; if (it && !it.archived && !it.wishlist) matched.push({ g, it, crop }); else fresh.push({ g, crop }); }
         card.textContent = '';
         card.appendChild(h('h2', {}, 'Found ' + list.length + (list.length === 1 ? ' piece' : ' pieces') + ' in this photo'));
-        card.appendChild(h('p', { class: 'muted' }, matched.length + ' already in your closet, ' + fresh.length + ' new. The app compared type, colour and pattern; check each match yourself.'));
+        card.appendChild(h('p', { class: 'muted' }, matched.length + ' already in your closet, ' + fresh.length + ' new' + (onDevice ? '. Found on this device by type and colour: a top is filed under T-shirts, and a match is only a likely one. Check each, and edit the type or name in your closet.' : '. The app compared type, colour and pattern; check each match yourself.')));
         const asNew = (m, row) => { row.remove(); const d = addDraft(m.crop); applyAi(d, m.g); setStatus(d, '', 'Added as a new piece. Check the details, then save.'); };
         matched.forEach((m) => { const u = URL.createObjectURL(m.crop); urls.push(u);
           const row = h('div', { class: 'list-row', style: { flexWrap: 'wrap' } }, h('div', { class: 'thumb', style: { width: '72px', height: '72px', flex: 'none' } }, h('img', { src: u, alt: 'From your photo: ' + m.g.name })),

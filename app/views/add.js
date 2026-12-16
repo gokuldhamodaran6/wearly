@@ -139,7 +139,7 @@
           h('div', { class: 'row', role: 'group', 'aria-label': 'Add to' }, chipCloset, chipWish), modeHint),
         zone, pickMsg,
         h('p', { class: 'muted small' }, canSee
-          ? 'Each photo you add here is sent to Claude to find every piece in it and check it against your closet. Pieces you already own are shown with their match; only new pieces are added, after you check them.'
+          ? 'Each photo you add here is sent to an AI service to find every piece in it and check it against your closet. Pieces you already own are shown with their match. New pieces are added to your closet automatically with their type; you can undo or edit each one.'
           : 'Automatic details are not available here. Wearly picks the main colour from each photo and you fill in the rest.'));
 
       const queueTitle = h('h2', {});
@@ -228,7 +228,18 @@
           m.row = row; card.appendChild(row); });
         if (matched.length) { const logBtn = W.ui.btn('Log these ' + matched.length + ' as worn today', async () => { logBtn.disabled = true; try { const ids = matched.filter((m) => m.row && m.row.isConnected).map((m) => m.it.id); if (!ids.length) { logBtn.remove(); return; } await W.model.logWear(ids); W.ui.toast('Logged as worn today'); logBtn.remove(); } catch (e) { logBtn.disabled = false; } }, { icon: 'check' });
           card.appendChild(h('div', { class: 'row' }, logBtn)); }
-        fresh.forEach((f) => { const d = addDraft(f.crop); applyAi(d, f.g); setStatus(d, '', 'New: not in your closet yet. Check the details, then save.'); });
+        /* new pieces with a clear name and type go straight into the closet; anything unclear waits for you as a card */
+        for (const f of fresh) {
+          if (!wishlist && f.g.name && f.g.category) {
+            try { const photo = await W.img.save(f.crop); const it = await W.store.put('items', { name: f.g.name, category: f.g.category, color: f.g.color || '', colorHex: f.g.colorHex || '#9aa0b5', pattern: f.g.pattern || '', fabric: f.g.fabric || '', size: '', price: null, season: f.g.season || [], occasion: f.g.occasion || [], photo, wishlist: false, link: '', notes: '', laundry: 'clean', wearsSinceWash: 0, wearsBeforeWash: null, archived: false });
+              if (!alive) return; saved++;
+              const row = h('div', { class: 'list-row', style: { flexWrap: 'wrap' } }, W.ui.thumb(it, 72), h('div', { class: 'col', style: { gap: '2px', flex: '1 1 160px' } }, h('span', { class: 'strong' }, it.name), h('span', { class: 'small muted' }, it.category + (it.color ? ' · ' + it.color : '')), h('span', { class: 'badge badge-ok', style: { alignSelf: 'flex-start' } }, 'Added to your closet')),
+                W.ui.btn('Undo', async (e) => { e.currentTarget.disabled = true; try { await W.store.remove('items', it.id); await W.img.remove(photo); saved = Math.max(0, saved - 1); row.remove(); } catch (err) { e.currentTarget.disabled = false; } }, { cls: 'btn-sm' }));
+              card.appendChild(row); continue; } catch (e) { console.error(e); }
+          }
+          const d = addDraft(f.crop); applyAi(d, f.g); setStatus(d, '', 'New: not in your closet yet. Check the details, then save.');
+        }
+        if (fresh.length) card.appendChild(h('div', { class: 'row' }, W.ui.btn('See my closet', () => W.go('closet'), { cls: 'btn-sm', icon: 'hanger' })));
         if (!fresh.length) card.appendChild(h('p', { class: 'small muted' }, 'Nothing new to add from this photo.'));
         card.appendChild(h('div', { class: 'row' }, W.ui.btn('Dismiss', () => card.remove(), { cls: 'btn-sm' })));
       }

@@ -19,6 +19,10 @@ Serves the Wearly web app and runs AI try-on: the app sends your photo and a gar
 | `FAL_MODEL` | Try-on model id on fal.ai. | `fal-ai/fashn/tryon/v1.6` |
 | `FAL_MODE` | `performance`, `balanced` or `quality`. | `balanced` |
 | `TRYON_PROVIDER` | `pruna`, `fal`, `mock` (testing) or `none`. | `pruna` when `PRUNA_KEY` is set, else `fal` when `FAL_KEY` is set |
+| `GEMINI_KEY` | A Google Gemini API key. Turns on the photo scan on Add, outfit matching and the stylist chat. | none |
+| `GEMINI_MODEL` | Gemini model id. | `gemini-flash-latest` |
+| `ANTHROPIC_API_KEY` | Used for the same features when no Gemini key is set. | none |
+| `AI_DAILY_CAP`, `AI_PER_IP_HOUR` | Limits on AI requests. | 1000, 60 |
 | `TRYON_DAILY_CAP` | Most try-on images per day across all users. A cost guard. | 200 |
 | `TRYON_PER_IP_HOUR` | Most try-on images per visitor per hour. | 20 |
 | `PORT` | Port to listen on. | 3000 |
@@ -39,4 +43,4 @@ Serves the Wearly web app and runs AI try-on: the app sends your photo and a gar
 ## What this server does not do yet
 
 - Accounts and cloud sync: on this hosting the wardrobe is saved in each visitor's own browser.
-- Claude features (photo scan on Add, stylist chat, outfit matching) need the Claude-hosted version of the app or an AI key wired in here.
+- The photo scan on Add, stylist chat and outfit matching need `GEMINI_KEY` or `ANTHROPIC_API_KEY`. The Gemini and Anthropic calls were tested only in mock mode, not against the live services.

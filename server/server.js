@@ -12,6 +12,13 @@ const PROVIDER = (process.env.TRYON_PROVIDER || (PRUNA_KEY ? 'pruna' : process.e
 const FAL_KEY = process.env.FAL_KEY || '';
 const FAL_MODEL = process.env.FAL_MODEL || 'fal-ai/fashn/tryon/v1.6';
 const FAL_MODE = process.env.FAL_MODE || 'balanced';
+const GEMINI_KEY = process.env.GEMINI_KEY || '';
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-flash-latest';
+const ANTHROPIC_KEY = process.env.ANTHROPIC_API_KEY || '';
+const ANTHROPIC_MODEL = process.env.ANTHROPIC_MODEL || 'claude-haiku-5-5';
+const AI_PROVIDER = (process.env.AI_PROVIDER || (GEMINI_KEY ? 'gemini' : ANTHROPIC_KEY ? 'anthropic' : 'none')).toLowerCase();   // gemini | anthropic | mock | none
+const AI_DAILY_CAP = Number(process.env.AI_DAILY_CAP) || 1000;
+const AI_PER_IP_HOUR = Number(process.env.AI_PER_IP_HOUR) || 60;
 const DAILY_CAP = Number(process.env.TRYON_DAILY_CAP) || 200;          // total generations per day, a cost guard
 const PER_IP_HOUR = Number(process.env.TRYON_PER_IP_HOUR) || 20;
 const MAX_BODY = 30 * 1024 * 1024;
@@ -37,6 +44,34 @@ function allow(ip) {
   if (list.length >= PER_IP_HOUR) return 'You have reached the hourly try-on limit. Try again later.';
   list.push(now); hits.set(ip, list); dayCount++; return null;
 }
+
+/* ---------- AI assistant (reads photos, answers stylist questions) ---------- */
+const aiHits = new Map(); let aiDay = '', aiCount = 0;
+function allowAi(ip) {
+  const today = new Date().toISOString().slice(0, 10); if (today !== aiDay) { aiDay = today; aiCount = 0; }
+  if (aiCount >= AI_DAILY_CAP) return 'The daily AI limit for this app has been reached. Try again tomorrow.';
+  const now = Date.now(); const list = (aiHits.get(ip) || []).filter((t) => now - t < 3600000);
+  if (list.length >= AI_PER_IP_HOUR) return 'You have reached the hourly AI limit. Try again later.';
+  list.push(now); aiHits.set(ip, list); aiCount++; return null;
+}
+async function askAi(prompt, images, wantJson) {
+  if (AI_PROVIDER === 'mock') return wantJson ? '{"garments": []}' : 'Test mode answer.';
+  const imgs = images.map((d) => { const m = /^data:(image\/[a-z]+);base64,(.+)$/.exec(d); return { type: m[1], data: m[2] }; });
+  if (AI_PROVIDER === 'gemini') {
+    const body = { contents: [{ role: 'user', parts: [{ text: prompt }].concat(imgs.map((i) => ({ inline_data: { mime_type: i.type, data: i.data } }))) }], generationConfig: Object.assign({ temperature: 0.2 }, wantJson ? { responseMimeType: 'application/json' } : {}) };
+    const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(GEMINI_MODEL) + ':generateContent', { method: 'POST', headers: { 'x-goog-api-key': GEMINI_KEY, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    if (!r.ok) throw Object.assign(new Error('AI provider refused (' + r.status + '): ' + (await r.text()).slice(0, 300)), { code: r.status === 429 ? 429 : 502 });
+    const j = await r.json(); const parts = (((j.candidates || [])[0] || {}).content || {}).parts || []; const text = parts.map((p) => p.text || '').join(''); if (!text) throw new Error('AI provider returned no text'); return text;
+  }
+  if (AI_PROVIDER === 'anthropic') {
+    const content = imgs.map((i) => ({ type: 'image', source: { type: 'base64', media_type: i.type, data: i.data } })).concat([{ type: 'text', text: prompt }]);
+    const r = await fetch('https://api.anthropic.com/v1/messages', { method: 'POST', headers: { 'x-api-key': ANTHROPIC_KEY, 'anthropic-version': '2023-06-01', 'Content-Type': 'application/json' }, body: JSON.stringify({ model: ANTHROPIC_MODEL, max_tokens: 2000, messages: [{ role: 'user', content }] }) });
+    if (!r.ok) throw Object.assign(new Error('AI provider refused (' + r.status + '): ' + (await r.text()).slice(0, 300)), { code: r.status === 429 ? 429 : 502 });
+    const j = await r.json(); const text = (j.content || []).map((p) => p.text || '').join(''); if (!text) throw new Error('AI provider returned no text'); return text;
+  }
+  throw Object.assign(new Error('not configured'), { code: 503 });
+}
+const aiReady = () => AI_PROVIDER === 'mock' || (AI_PROVIDER === 'gemini' && !!GEMINI_KEY) || (AI_PROVIDER === 'anthropic' && !!ANTHROPIC_KEY);
 
 /* ---------- providers ---------- */
 const CATEGORY = { top: 'tops', layer: 'tops', bottom: 'bottoms', dress: 'one-pieces' };
@@ -90,7 +125,17 @@ async function tryOn(person, garments, slot) {
 
 /* ---------- routes ---------- */
 async function api(req, res, url) {
-  if (url.pathname === '/api/health' && req.method === 'GET') return send(res, 200, { ok: true, tryon: PROVIDER === 'fal' ? !!FAL_KEY : PROVIDER === 'pruna' ? !!PRUNA_KEY : PROVIDER === 'mock', provider: PROVIDER, multi: PROVIDER === 'pruna' || PROVIDER === 'mock', test: PROVIDER === 'mock' });
+  if (url.pathname === '/api/health' && req.method === 'GET') return send(res, 200, { ok: true, tryon: PROVIDER === 'fal' ? !!FAL_KEY : PROVIDER === 'pruna' ? !!PRUNA_KEY : PROVIDER === 'mock', provider: PROVIDER, multi: PROVIDER === 'pruna' || PROVIDER === 'mock', test: PROVIDER === 'mock', ai: aiReady(), vision: aiReady() });
+  if (url.pathname === '/api/ai' && req.method === 'POST') {
+    const origin = req.headers.origin; if (origin && new URL(origin).host !== req.headers.host) return send(res, 403, { error: 'This endpoint only serves this app.' });
+    if (!aiReady()) return send(res, 503, { error: 'AI features are not set up on this server yet.' });
+    let body; try { body = await readJson(req); } catch (e) { return send(res, e.code || 400, { error: e.code === 413 ? 'Those photos are too large.' : 'The request could not be read.' }); }
+    const prompt = typeof body.prompt === 'string' ? body.prompt.slice(0, 60000) : ''; const images = Array.isArray(body.images) ? body.images.slice(0, 4) : [];
+    if (!prompt || !images.every(isImageDataUrl)) return send(res, 400, { error: 'Send a prompt and up to four photos as JPEG, PNG or WebP.' });
+    const refused = allowAi(ipOf(req)); if (refused) return send(res, 429, { error: refused });
+    try { return send(res, 200, { text: await askAi(prompt, images, !!body.json) }); }
+    catch (e) { console.error('[ai]', e.message); return send(res, e.code === 429 ? 429 : e.code === 503 ? 503 : 502, { error: e.code === 429 ? 'The AI service is busy or over its free limit. Try again in a minute.' : 'The AI service could not answer. Try again.' }); }
+  }
   if (url.pathname === '/api/tryon' && req.method === 'POST') {
     const origin = req.headers.origin; if (origin && new URL(origin).host !== req.headers.host) return send(res, 403, { error: 'This endpoint only serves this app.' });
     if (PROVIDER === 'none' || (PROVIDER === 'fal' && !FAL_KEY) || (PROVIDER === 'pruna' && !PRUNA_KEY)) return send(res, 503, { error: 'AI try-on is not set up on this server yet.' });

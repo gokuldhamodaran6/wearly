@@ -219,7 +219,15 @@
     /* AI try-on is offered only where the app is served by its own server (see server/README.md) */
     /* the try-on backend: this app's own server at api/, or a backend address handed over by the hosting page (?api=https://name.convex.site) */
     W.apiBase = 'api/'; try { const q = new URLSearchParams(location.search).get('api'); if (q && /^https:\/\/[a-z0-9-]+\.convex\.site$/.test(q)) W.apiBase = q + '/'; } catch (e) { /* keep the default */ }
-    W.tryonApi = null; if (!(window.claude && window.claude.use)) { try { const r = await withTimeout(fetch(W.apiBase + 'health', { cache: 'no-store' }), 6000); if (r.ok) { const j = await r.json(); if (j && j.tryon) W.tryonApi = { test: !!j.test, multi: !!j.multi }; } } catch (e) { /* no server here */ } }
+    W.tryonApi = null; if (!(window.claude && window.claude.use)) { try { const r = await withTimeout(fetch(W.apiBase + 'health', { cache: 'no-store' }), 6000); if (r.ok) { const j = await r.json(); if (j && j.tryon) W.tryonApi = { test: !!j.test, multi: !!j.multi }; if (j && j.ai && !sample) { /* AI through this app's own server */
+        const toUrl = (b) => new Promise((res, rej) => { const fr = new FileReader(); fr.onload = () => res(fr.result); fr.onerror = rej; fr.readAsDataURL(b); });
+        const call = async (input, o, json) => { const prompt = typeof input === 'string' ? input : (input || []).map((m) => (m.role === 'assistant' ? 'Assistant: ' : 'User: ') + m.content).join('\n\n');
+          const images = []; for (const b of ((o && o.images) || [])) images.push(await toUrl(b));
+          const rr = await fetch(W.apiBase + 'ai', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt, images, json }) }); const jj = await rr.json().catch(() => ({}));
+          if (!rr.ok || typeof jj.text !== 'string') throw new Error(jj.error || 'ai_failed'); return jj.text; };
+        const shim = async (input, o) => { const text = await call(input, o, false); if (o && o.onText) o.onText({ text, delta: text }); return { text, truncated: false }; };
+        shim.json = async (input, o) => { const t = await call(input, o, true); const m = t.match(/[\[{][\s\S]*[\]}]/); return JSON.parse(m ? m[0] : t); };
+        shim.limits = async () => ({ images: !!j.vision }); sample = shim; canImages = !!j.vision; W.caps.ai = true; W.caps.vision = canImages; } } } catch (e) { /* no server here */ } }
     if (sample) { try { canImages = !!(await sample.limits()).images; } catch (e) { canImages = false; } }
     W.caps = { db: !!W.db, assets: !!assets, ai: !!sample, vision: canImages };
     await Promise.all(PRIVATE.concat(SHARED).map((c) => W.store.refresh(c)));

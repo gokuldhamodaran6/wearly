@@ -1,0 +1,120 @@
+/* Wearly server: serves the web app and runs AI try-on through a provider, keeping the provider key on the server.
+   No dependencies: Node 18 or newer. Configure with environment variables (see README.md). */
+'use strict';
+const http = require('http'); const fs = require('fs'); const path = require('path');
+
+const PORT = Number(process.env.PORT) || 3000;
+const PUBLIC = path.join(__dirname, 'public');
+const PRUNA_KEY = process.env.PRUNA_KEY || '';
+const PRUNA_BASE = (process.env.PRUNA_BASE || 'https://api.pruna.ai/v1').replace(/\/$/, '');
+const PRUNA_TURBO = process.env.PRUNA_TURBO !== 'false';
+const PROVIDER = (process.env.TRYON_PROVIDER || (PRUNA_KEY ? 'pruna' : process.env.FAL_KEY ? 'fal' : 'none')).toLowerCase();   // pruna | fal | mock | none
+const FAL_KEY = process.env.FAL_KEY || '';
+const FAL_MODEL = process.env.FAL_MODEL || 'fal-ai/fashn/tryon/v1.6';
+const FAL_MODE = process.env.FAL_MODE || 'balanced';
+const DAILY_CAP = Number(process.env.TRYON_DAILY_CAP) || 200;          // total generations per day, a cost guard
+const PER_IP_HOUR = Number(process.env.TRYON_PER_IP_HOUR) || 20;
+const MAX_BODY = 30 * 1024 * 1024;
+const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8', '.txt': 'text/plain; charset=utf-8', '.md': 'text/markdown; charset=utf-8', '.png': 'image/png', '.jpg': 'image/jpeg', '.svg': 'image/svg+xml', '.ico': 'image/x-icon' };
+
+/* ---------- small helpers ---------- */
+const send = (res, code, body, headers) => { const data = typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body);
+  res.writeHead(code, Object.assign({ 'Content-Type': typeof body === 'string' || Buffer.isBuffer(body) ? 'text/plain; charset=utf-8' : 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'same-origin', 'Cache-Control': 'no-store' }, headers || {})); res.end(data); };
+const readJson = (req) => new Promise((resolve, reject) => { let size = 0; const chunks = [];
+  req.on('data', (c) => { size += c.length; if (size > MAX_BODY) { reject(Object.assign(new Error('too large'), { code: 413 })); req.destroy(); } else chunks.push(c); });
+  req.on('end', () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); } catch (e) { reject(Object.assign(new Error('bad json'), { code: 400 })); } });
+  req.on('error', reject); });
+const isImageDataUrl = (s) => typeof s === 'string' && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(s) && s.length < 9 * 1024 * 1024;
+const ipOf = (req) => String((req.headers['x-forwarded-for'] || '').split(',')[0] || req.socket.remoteAddress || 'unknown').trim();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/* ---------- usage guards (in memory: resets when the server restarts) ---------- */
+const hits = new Map(); let day = '', dayCount = 0;
+function allow(ip) {
+  const today = new Date().toISOString().slice(0, 10); if (today !== day) { day = today; dayCount = 0; }
+  if (dayCount >= DAILY_CAP) return 'The daily try-on limit for this app has been reached. Try again tomorrow.';
+  const now = Date.now(); const list = (hits.get(ip) || []).filter((t) => now - t < 3600000);
+  if (list.length >= PER_IP_HOUR) return 'You have reached the hourly try-on limit. Try again later.';
+  list.push(now); hits.set(ip, list); dayCount++; return null;
+}
+
+/* ---------- providers ---------- */
+const CATEGORY = { top: 'tops', layer: 'tops', bottom: 'bottoms', dress: 'one-pieces' };
+async function falTryOn(person, garment, slot) {
+  const input = { model_image: person, garment_image: garment, category: CATEGORY[slot] || 'auto', mode: FAL_MODE, garment_photo_type: 'auto', num_samples: 1 };
+  const headers = { Authorization: 'Key ' + FAL_KEY, 'Content-Type': 'application/json' };
+  const sub = await fetch('https://queue.fal.run/' + FAL_MODEL, { method: 'POST', headers, body: JSON.stringify(input) });
+  if (!sub.ok) throw new Error('provider refused the request (' + sub.status + '): ' + (await sub.text()).slice(0, 300));
+  const job = await sub.json(); if (!job.status_url || !job.response_url) throw new Error('provider gave no job address');
+  for (let i = 0; i < 90; i++) {                                   /* up to about 3 minutes */
+    await sleep(2000); const st = await (await fetch(job.status_url, { headers })).json();
+    if (st.status === 'COMPLETED') break; if (st.status && !/IN_QUEUE|IN_PROGRESS/.test(st.status)) throw new Error('provider job ended as ' + st.status);
+    if (i === 89) throw new Error('provider took too long');
+  }
+  const out = await (await fetch(job.response_url, { headers })).json();
+  const url = out && out.images && out.images[0] && out.images[0].url; if (!url) throw new Error('provider returned no image: ' + JSON.stringify(out).slice(0, 300));
+  if (/^data:image\//.test(url)) return url;
+  const img = await fetch(url); if (!img.ok) throw new Error('could not download the result');
+  const type = (img.headers.get('content-type') || 'image/png').split(';')[0]; const buf = Buffer.from(await img.arrayBuffer());
+  if (buf.length > 12 * 1024 * 1024) throw new Error('result too large'); return 'data:' + type + ';base64,' + buf.toString('base64');
+}
+const toBuffer = (dataUrl) => { const m = /^data:(image\/[a-z]+);base64,(.+)$/.exec(dataUrl); return { type: m[1], buf: Buffer.from(m[2], 'base64') }; };
+const firstUrl = (v, depth) => { if (depth > 5 || v == null) return null; if (typeof v === 'string') return /^(https?:\/\/|data:image\/)/.test(v) ? v : null;
+  if (Array.isArray(v)) { for (const x of v) { const u = firstUrl(x, depth + 1); if (u) return u; } return null; }
+  if (typeof v === 'object') { for (const k of ['generation_url', 'output', 'outputs', 'image', 'images', 'url', 'result', 'data']) { if (k in v) { const u = firstUrl(v[k], depth + 1); if (u) return u; } } } return null; };
+/* Pruna P-Image-Try-On: upload each photo, then one call dresses the person in every garment (up to 11). */
+async function prunaUpload(dataUrl, name) {
+  const f = toBuffer(dataUrl); const form = new FormData(); form.append('content', new Blob([f.buf], { type: f.type }), name + '.' + f.type.split('/')[1].replace('jpeg', 'jpg'));
+  const r = await fetch(PRUNA_BASE + '/files', { method: 'POST', headers: { apikey: PRUNA_KEY }, body: form });
+  if (!r.ok) throw new Error('upload refused (' + r.status + '): ' + (await r.text()).slice(0, 200));
+  const j = await r.json(); const url = (j.urls && (j.urls.get || j.urls.download)) || j.url || (j.id ? PRUNA_BASE + '/files/' + j.id : null); if (!url) throw new Error('upload gave no file address: ' + JSON.stringify(j).slice(0, 200)); return url;
+}
+async function prunaTryOn(person, garments) {
+  const personUrl = await prunaUpload(person, 'person'); const garmentUrls = []; for (let i = 0; i < garments.length; i++) garmentUrls.push(await prunaUpload(garments[i], 'garment' + (i + 1)));
+  const r = await fetch(PRUNA_BASE + '/predictions', { method: 'POST', headers: { apikey: PRUNA_KEY, Model: 'p-image-try-on', 'Try-Sync': 'true', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ input: { person_image: personUrl, garment_images: garmentUrls, turbo: PRUNA_TURBO, output_format: 'jpg' } }) });
+  if (!r.ok) throw new Error('provider refused the request (' + r.status + '): ' + (await r.text()).slice(0, 300));
+  const out = await r.json(); const url = firstUrl(out, 0); if (!url) throw new Error('provider returned no image: ' + JSON.stringify(out).slice(0, 300));
+  if (/^data:image\//.test(url)) return url;
+  const img = await fetch(url, { headers: url.indexOf(PRUNA_BASE) === 0 ? { apikey: PRUNA_KEY } : {} }); if (!img.ok) throw new Error('could not download the result (' + img.status + ')');
+  const type = (img.headers.get('content-type') || 'image/jpeg').split(';')[0]; const buf = Buffer.from(await img.arrayBuffer());
+  if (!/^image\//.test(type) || buf.length > 12 * 1024 * 1024) throw new Error('unexpected result'); return 'data:' + type + ';base64,' + buf.toString('base64');
+}
+async function tryOn(person, garments, slot) {
+  if (PROVIDER === 'mock') { await sleep(400); return person; }     /* testing only: returns the person photo unchanged */
+  if (PROVIDER === 'pruna') return prunaTryOn(person, garments);
+  const garment = garments[0];
+  if (PROVIDER === 'fal') return falTryOn(person, garment, slot);
+  throw Object.assign(new Error('not configured'), { code: 503 });
+}
+
+/* ---------- routes ---------- */
+async function api(req, res, url) {
+  if (url.pathname === '/api/health' && req.method === 'GET') return send(res, 200, { ok: true, tryon: PROVIDER === 'fal' ? !!FAL_KEY : PROVIDER === 'pruna' ? !!PRUNA_KEY : PROVIDER === 'mock', provider: PROVIDER, multi: PROVIDER === 'pruna' || PROVIDER === 'mock', test: PROVIDER === 'mock' });
+  if (url.pathname === '/api/tryon' && req.method === 'POST') {
+    const origin = req.headers.origin; if (origin && new URL(origin).host !== req.headers.host) return send(res, 403, { error: 'This endpoint only serves this app.' });
+    if (PROVIDER === 'none' || (PROVIDER === 'fal' && !FAL_KEY) || (PROVIDER === 'pruna' && !PRUNA_KEY)) return send(res, 503, { error: 'AI try-on is not set up on this server yet.' });
+    let body; try { body = await readJson(req); } catch (e) { return send(res, e.code || 400, { error: e.code === 413 ? 'Those photos are too large. Use smaller photos.' : 'The request could not be read.' }); }
+    const garments = Array.isArray(body.garments) ? body.garments : (body.garment ? [body.garment] : []);
+    if (!isImageDataUrl(body.person) || !garments.length || garments.length > 8 || !garments.every(isImageDataUrl)) return send(res, 400, { error: 'Send a person photo and one to eight garment photos as JPEG, PNG or WebP.' });
+    const slot = ['top', 'layer', 'bottom', 'dress'].includes(body.slot) ? body.slot : 'top';
+    const refused = allow(ipOf(req)); if (refused) return send(res, 429, { error: refused });
+    try { return send(res, 200, { image: await tryOn(body.person, garments, slot) }); }
+    catch (e) { console.error('[tryon]', e.message); return send(res, e.code || 502, { error: e.code === 503 ? 'AI try-on is not set up on this server yet.' : 'The try-on service could not make this image. Try again, or try a clearer garment photo.' }); }
+  }
+  return send(res, 404, { error: 'Not found' });
+}
+function statics(req, res, url) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, 'Method not allowed');
+  let rel; try { rel = decodeURIComponent(url.pathname); } catch (e) { return send(res, 400, 'Bad path'); }
+  if (rel.endsWith('/')) rel += 'index.html';
+  const file = path.normalize(path.join(PUBLIC, rel)); if (!file.startsWith(PUBLIC + path.sep)) return send(res, 403, 'Forbidden');
+  fs.stat(file, (err, st) => { if (err || !st.isFile()) return send(res, 404, 'Not found');
+    const type = TYPES[path.extname(file).toLowerCase()] || 'application/octet-stream';
+    res.writeHead(200, { 'Content-Type': type, 'Content-Length': st.size, 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'same-origin', 'Cache-Control': /vendor\//.test(rel) ? 'public, max-age=604800' : 'no-cache' });
+    if (req.method === 'HEAD') return res.end(); fs.createReadStream(file).pipe(res); });
+}
+http.createServer((req, res) => { let url; try { url = new URL(req.url, 'http://x'); } catch (e) { return send(res, 400, 'Bad request'); }
+  if (url.pathname.startsWith('/api/')) api(req, res, url).catch((e) => { console.error(e); if (!res.headersSent) send(res, 500, { error: 'Server error' }); });
+  else statics(req, res, url);
+}).listen(PORT, () => console.log('Wearly server on port ' + PORT + ' (try-on provider: ' + PROVIDER + ')'));

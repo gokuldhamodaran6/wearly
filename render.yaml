@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: wearly
+    runtime: node
+    rootDir: server
+    buildCommand: sh build.sh
+    startCommand: node server.js
+    healthCheckPath: /api/health
+    envVars:
+      - key: PRUNA_KEY
+        sync: false

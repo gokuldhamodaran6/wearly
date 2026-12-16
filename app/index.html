@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wearly: digital wardrobe and fashion planner</title>
+<meta name="claude:search" content="Wearly is a digital wardrobe and outfit planner app. People photograph their clothes, shoes and accessories, track what they wear and what is in the laundry, try outfits on a 3D avatar, plan outfits and goals on a calendar, ask an AI stylist, and share trip wardrobes with friends for ratings. Also called a closet organizer, virtual try-on or wardrobe tracker.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Inter+Tight:wght@500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="app">
+  <aside id="side">
+    <div class="brand"><span class="brand-mark" aria-hidden="true"></span><span>Wearly</span></div>
+    <nav id="nav" aria-label="Main"></nav>
+    <div class="side-foot"><div class="vault"><strong>PRIVATE BY DEFAULT</strong><span>Your wardrobe, photos and measurements are saved to your own private space. Friends see only the outfits you share.</span></div><div id="whoami" class="who"></div></div>
+  </aside>
+  <main id="main" tabindex="-1"><div class="boot">Loading your wardrobe…</div></main>
+  <nav id="tabs" aria-label="Tabs"></nav>
+</div>
+<div id="toasts" aria-live="polite"></div>
+<div id="modal-root"></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="core.js"></script>
+<script src="avatar.js"></script>
+<script src="realmodel.js"></script>
+<script src="wearon.js"></script>
+<script src="views/home.js"></script>
+<script src="views/closet.js"></script>
+<script src="views/add.js"></script>
+<script src="views/wear.js"></script>
+<script src="views/tryon.js"></script>
+<script src="views/planner.js"></script>
+<script src="views/stylist.js"></script>
+<script src="views/trips.js"></script>
+<script src="views/settings.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

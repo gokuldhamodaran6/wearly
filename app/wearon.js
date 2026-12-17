@@ -18,6 +18,9 @@
       const plain = border.filter((i) => dist(i) < 60).length / border.length;
       if (pureWhite) {                                               /* a cut-out the app made itself: its background is pure white, inside holes too */
         let x0 = w, y0 = h, x1 = 0, y1 = 0, kept = 0; for (let i = 0; i < w * h; i++) { if (px[i * 4] >= 247 && px[i * 4 + 1] >= 247 && px[i * 4 + 2] >= 247) px[i * 4 + 3] = 0; else { kept++; const xx = i % w, yy = (i - xx) / w; if (xx < x0) x0 = xx; if (xx > x1) x1 = xx; if (yy < y0) y0 = yy; if (yy > y1) y1 = yy; } }
+        /* trim the pale fringe that image compression leaves along the outline */
+        for (let pass = 0; pass < 3; pass++) { const kill = []; for (let i = 0; i < w * h; i++) { if (!px[i * 4 + 3]) continue; const xx = i % w; const edge = (xx > 0 && !px[(i - 1) * 4 + 3]) || (xx < w - 1 && !px[(i + 1) * 4 + 3]) || (i >= w && !px[(i - w) * 4 + 3]) || (i < w * h - w && !px[(i + w) * 4 + 3]);
+            if (edge && (pass === 0 || Math.min(px[i * 4], px[i * 4 + 1], px[i * 4 + 2]) >= 170)) kill.push(i); } kill.forEach((i) => { px[i * 4 + 3] = 0; }); }
         if (kept > w * h * 0.02) { x.putImageData(d, 0, 0); const t = document.createElement('canvas'); t.width = x1 - x0 + 1; t.height = y1 - y0 + 1; t.getContext('2d').drawImage(c, x0, y0, t.width, t.height, 0, 0, t.width, t.height); return { canvas: t, cut: true }; }
       }
       if (plain < 0.82) return { canvas: c, cut: false };            /* busy background: leave the photo as it is */

@@ -136,21 +136,35 @@
       const out = await seg(url); const w = im.naturalWidth, hh = im.naturalHeight;
       const base = document.createElement('canvas'); base.width = w; base.height = hh; const bx = base.getContext('2d'); bx.drawImage(im, 0, 0); const src = bx.getImageData(0, 0, w, hh).data;
       const groups = {};                                                   /* category -> merged mask (left and right shoe become one piece) */
-      (out || []).forEach((r) => { const key = String(r.label || '').toLowerCase(); const map = SEG_MAP[key]; const m = r.mask; if (!map || !m || !m.data) return;
-        const ch = m.channels || 1, mw = m.width, mh = m.height; const g = groups[map[0]] || (groups[map[0]] = { cat: map[0], word: map[1], mask: new Uint8Array(w * hh) });
+      const skin = { leg: new Uint8Array(w * hh), arm: new Uint8Array(w * hh) }; let person = false;
+      (out || []).forEach((r) => { const key = String(r.label || '').toLowerCase(); if (/^(face|hair)$/.test(key)) person = true; const m = r.mask; const part = /-leg$/.test(key) ? 'leg' : /-arm$/.test(key) ? 'arm' : null; const map = SEG_MAP[key] || (part ? [part, part] : null); if (!map || !m || !m.data) return;
+        const ch = m.channels || 1, mw = m.width, mh = m.height; const g = part ? { mask: skin[part] } : (groups[map[0]] || (groups[map[0]] = { cat: map[0], word: map[1], mask: new Uint8Array(w * hh) }));
         for (let y = 0; y < hh; y++) { const my = Math.min(mh - 1, Math.floor(y * mh / hh)); for (let x = 0; x < w; x++) { const mx = Math.min(mw - 1, Math.floor(x * mw / w)); if (m.data[(my * mw + mx) * ch] > 127) g.mask[y * w + x] = 1; } } });
-      const pieces = [];
-      for (const k of Object.keys(groups)) { const g = groups[k]; let n = 0, r = 0, gg = 0, b = 0, x0 = w, y0 = hh, x1 = 0, y1 = 0;
-        for (let i = 0; i < w * hh; i++) { if (!g.mask[i]) continue; n++; r += src[i * 4]; gg += src[i * 4 + 1]; b += src[i * 4 + 2]; const x = i % w, y = (i - x) / w; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+      /* keep only the main connected part of each mask (drops stray patches such as socks labelled as trousers); shoes keep both */
+      const mainPart = (mask, keepTwo) => { const lab = new Int32Array(w * hh), sizes = [0]; let cur = 0; const st = [];
+        for (let i0 = 0; i0 < w * hh; i0++) { if (!mask[i0] || lab[i0]) continue; cur++; let n = 0; lab[i0] = cur; st.push(i0);
+          while (st.length) { const i = st.pop(); n++; const x = i % w; if (x > 0 && mask[i - 1] && !lab[i - 1]) { lab[i - 1] = cur; st.push(i - 1); } if (x < w - 1 && mask[i + 1] && !lab[i + 1]) { lab[i + 1] = cur; st.push(i + 1); } if (i >= w && mask[i - w] && !lab[i - w]) { lab[i - w] = cur; st.push(i - w); } if (i < w * hh - w && mask[i + w] && !lab[i + w]) { lab[i + w] = cur; st.push(i + w); } }
+          sizes.push(n); }
+        const big = Math.max.apply(null, sizes); const floor = big * (keepTwo ? 0.25 : 0.6); for (let i = 0; i < w * hh; i++) if (mask[i] && sizes[lab[i]] < floor) mask[i] = 0; };
+      const extent = (mask) => { let top = hh, bot = -1, n = 0; for (let i = 0; i < w * hh; i++) if (mask[i]) { n++; const y = (i - i % w) / w; if (y < top) top = y; if (y > bot) bot = y; } return { top, bot, n }; };
+      /* the main colour is the most common one, not the average (a red and blue shirt is not brown) */
+      const mainColours = (mask) => { const bins = new Map(); let n = 0; for (let i = 0; i < w * hh; i++) { if (!mask[i]) continue; n++; const key = (src[i * 4] >> 5) << 6 | (src[i * 4 + 1] >> 5) << 3 | (src[i * 4 + 2] >> 5); const b = bins.get(key) || [0, 0, 0, 0]; b[0]++; b[1] += src[i * 4]; b[2] += src[i * 4 + 1]; b[3] += src[i * 4 + 2]; bins.set(key, b); }
+        const byName = new Map(); bins.forEach((b) => { const hex = '#' + [b[1], b[2], b[3]].map((v) => Math.round(v / b[0]).toString(16).padStart(2, '0')).join(''); const nm = nearestName(hex) || 'Grey'; const e = byName.get(nm) || { name: nm, n: 0, r: 0, g: 0, b: 0 }; e.n += b[0]; e.r += b[1]; e.g += b[2]; e.b += b[3]; byName.set(nm, e); });
+        const list = Array.from(byName.values()).sort((a, b) => b.n - a.n).map((e) => ({ name: e.name, share: e.n / n, hex: '#' + [e.r, e.g, e.b].map((v) => Math.round(v / e.n).toString(16).padStart(2, '0')).join('') })); return list; };
+      const pieces = []; const shoesExt = groups.Shoes ? extent(groups.Shoes.mask) : null; const legExt = extent(skin.leg), armExt = extent(skin.arm);
+      for (const k of Object.keys(groups)) { const g = groups[k]; mainPart(g.mask, g.cat === 'Shoes'); let n = 0, x0 = w, y0 = hh, x1 = 0, y1 = 0;
+        for (let i = 0; i < w * hh; i++) { if (!g.mask[i]) continue; n++; const x = i % w, y = (i - x) / w; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
         if (n < w * hh * 0.012) continue;                                  /* too small to be a real piece */
-        const hex = '#' + [r, gg, b].map((v) => Math.round(v / n).toString(16).padStart(2, '0')).join(''); const colour = nearestName(hex);
+        if (g.cat === 'Trousers') { const end = Math.max(shoesExt ? shoesExt.top : -1, legExt.bot); const short = end > y1 ? (y1 - y0) / (end - y0) < 0.62 : (y1 - y0) / Math.max(1, x1 - x0) < 1.15; if (short) { g.cat = 'Shorts'; g.word = 'shorts'; } }
+        if (g.cat === 'T-shirts' && person && armExt.n < n * 0.05) { g.cat = 'Shirts'; g.word = 'long-sleeve top'; }
+        const cols = mainColours(g.mask); const hex = cols[0].hex; const two = cols[1] && cols[1].share >= 0.22 && cols[1].name !== cols[0].name; const colour = two ? cols[0].name + ' and ' + cols[1].name.toLowerCase() : cols[0].name;
         const pad = Math.round(Math.max(x1 - x0, y1 - y0) * 0.06); const cw = x1 - x0 + 1 + pad * 2, chh = y1 - y0 + 1 + pad * 2;
         const c = document.createElement('canvas'); c.width = cw; c.height = chh; const cx = c.getContext('2d'); cx.fillStyle = '#FFFFFF'; cx.fillRect(0, 0, cw, chh);
         const cut = cx.createImageData(x1 - x0 + 1, y1 - y0 + 1);
         for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) { const i = y * w + x, o = ((y - y0) * (x1 - x0 + 1) + (x - x0)) * 4; const on = g.mask[i]; cut.data[o] = on ? src[i * 4] : 255; cut.data[o + 1] = on ? src[i * 4 + 1] : 255; cut.data[o + 2] = on ? src[i * 4 + 2] : 255; cut.data[o + 3] = 255; }
         cx.putImageData(cut, pad, pad);
         const blob = await new Promise((res) => c.toBlob(res, 'image/jpeg', 0.92)); if (!blob) continue; let crop; try { crop = new File([blob], g.word + '.jpg', { type: 'image/jpeg' }); } catch (e) { crop = blob; }
-        pieces.push({ name: (colour ? colour + ' ' : '') + g.word, category: g.cat, color: colour || '', colorHex: hex, pattern: '', fabric: '', season: [], occasion: [], box: null, matchId: null, crop, area: n }); }
+        pieces.push({ name: (colour ? colour + ' ' : '') + g.word, category: g.cat, color: colour || '', colorHex: hex, pattern: two ? 'Multicolour' : '', fabric: '', season: [], occasion: [], box: null, matchId: null, crop, area: n, cutout: true }); }
       pieces.sort((a, b) => b.area - a.area);
       /* a piece of the same type and nearly the same colour already in the closet counts as a likely match */
       const rgb = (h6) => [1, 3, 5].map((i) => parseInt(h6.slice(i, i + 2), 16));
@@ -278,7 +292,7 @@
         /* new pieces with a clear name and type go straight into the closet; anything unclear waits for you as a card */
         for (const f of fresh) {
           if (!wishlist && f.g.name && f.g.category) {
-            try { const photo = await W.img.save(f.crop); const it = await W.store.put('items', { name: f.g.name, category: f.g.category, color: f.g.color || '', colorHex: f.g.colorHex || '#9aa0b5', pattern: f.g.pattern || '', fabric: f.g.fabric || '', size: '', price: null, season: f.g.season || [], occasion: f.g.occasion || [], photo, wishlist: false, link: '', notes: '', laundry: 'clean', wearsSinceWash: 0, wearsBeforeWash: null, archived: false });
+            try { const photo = await W.img.save(f.crop); const it = await W.store.put('items', { name: f.g.name, category: f.g.category, color: f.g.color || '', colorHex: f.g.colorHex || '#9aa0b5', pattern: f.g.pattern || '', fabric: f.g.fabric || '', size: '', price: null, season: f.g.season || [], occasion: f.g.occasion || [], photo, wishlist: false, link: '', notes: '', laundry: 'clean', wearsSinceWash: 0, wearsBeforeWash: null, archived: false, cutout: !!f.g.cutout });
               if (!alive) return; saved++;
               const row = h('div', { class: 'list-row', style: { flexWrap: 'wrap' } }, W.ui.thumb(it, 72), h('div', { class: 'col', style: { gap: '2px', flex: '1 1 160px' } }, h('span', { class: 'strong' }, it.name), h('span', { class: 'small muted' }, it.category + (it.color ? ' · ' + it.color : '')), h('span', { class: 'badge badge-ok', style: { alignSelf: 'flex-start' } }, 'Added to your closet')),
                 W.ui.btn('Undo', async (e) => { e.currentTarget.disabled = true; try { await W.store.remove('items', it.id); await W.img.remove(photo); saved = Math.max(0, saved - 1); row.remove(); } catch (err) { e.currentTarget.disabled = false; } }, { cls: 'btn-sm' }));

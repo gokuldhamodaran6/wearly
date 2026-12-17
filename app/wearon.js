@@ -6,7 +6,7 @@
   const loadImg = (url) => new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = () => rej(new Error('image')); im.src = url; });
 
   /* Garment cut-out: if the photo's border is one plain colour, flood-fill that background away from the edges. Returns {canvas, cut:boolean}. */
-  async function cutout(url) {
+  async function cutout(url, pureWhite) {
     if (cuts.has(url)) return cuts.get(url);
     const p = (async () => {
       const im = await loadImg(url); const k = Math.min(1, 640 / Math.max(im.naturalWidth, im.naturalHeight)); const w = Math.max(8, Math.round(im.naturalWidth * k)), h = Math.max(8, Math.round(im.naturalHeight * k));
@@ -16,6 +16,10 @@
       let r = 0, g = 0, b = 0; border.forEach((i) => { r += px[i * 4]; g += px[i * 4 + 1]; b += px[i * 4 + 2]; }); r /= border.length; g /= border.length; b /= border.length;
       const dist = (i) => Math.abs(px[i * 4] - r) + Math.abs(px[i * 4 + 1] - g) + Math.abs(px[i * 4 + 2] - b);
       const plain = border.filter((i) => dist(i) < 60).length / border.length;
+      if (pureWhite) {                                               /* a cut-out the app made itself: its background is pure white, inside holes too */
+        let x0 = w, y0 = h, x1 = 0, y1 = 0, kept = 0; for (let i = 0; i < w * h; i++) { if (px[i * 4] >= 247 && px[i * 4 + 1] >= 247 && px[i * 4 + 2] >= 247) px[i * 4 + 3] = 0; else { kept++; const xx = i % w, yy = (i - xx) / w; if (xx < x0) x0 = xx; if (xx > x1) x1 = xx; if (yy < y0) y0 = yy; if (yy > y1) y1 = yy; } }
+        if (kept > w * h * 0.02) { x.putImageData(d, 0, 0); const t = document.createElement('canvas'); t.width = x1 - x0 + 1; t.height = y1 - y0 + 1; t.getContext('2d').drawImage(c, x0, y0, t.width, t.height, 0, 0, t.width, t.height); return { canvas: t, cut: true }; }
+      }
       if (plain < 0.82) return { canvas: c, cut: false };            /* busy background: leave the photo as it is */
       const TOL = 74, seen = new Uint8Array(w * h), stack = [];
       border.forEach((i) => { if (!seen[i] && dist(i) < TOL) { seen[i] = 1; stack.push(i); } });
@@ -73,7 +77,7 @@
     const list = items.slice().sort((a, b) => (ORDER[W.slotOf(a.category)] || 0) - (ORDER[W.slotOf(b.category)] || 0));
     for (const it of list) {
       const url = W.img.url(it.photo); if (!url) { out.skipped.push({ id: it.id, why: 'no photo' }); continue; }
-      const g = await cutout(url); if (!g) { out.skipped.push({ id: it.id, why: 'photo could not be read' }); continue; }
+      const g = await cutout(url, !!it.cutout); if (!g) { out.skipped.push({ id: it.id, why: 'photo could not be read' }); continue; }
       const pl = place(it, g.canvas, P); if (!pl) { out.skipped.push({ id: it.id, why: 'not shown on the photo' }); continue; }
       const a = (adjust && adjust[it.id]) || {}; const s = a.s || 1; const w = pl.w * s, h = pl.h * s; const cx = pl.cx + (a.dx || 0) * P.shW, top = pl.top + (a.dy || 0) * P.shW - (h - pl.h) * 0.15;
       x.save(); x.translate(cx, top); x.rotate(pl.rot); x.shadowColor = 'rgba(0,0,0,0.28)'; x.shadowBlur = Math.max(6, P.shW * 0.06); x.shadowOffsetY = Math.max(2, P.shW * 0.02);

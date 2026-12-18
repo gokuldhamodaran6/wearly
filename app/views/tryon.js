@@ -126,7 +126,7 @@
       params = params || {};
       let tab = params.tab === 'body' ? 'body' : 'try';
       let autoScan = false;
-      let aiResult = null;
+      let aiResult = null, aiVideo = null;
       let viewMode = params.view === '3d' ? '3d' : 'board';
       let includeWishlist = false, angle = 0, spinning = false, avatar = null, alive = true;
       const sel = {}; SLOT_KEYS.forEach((k) => { sel[k] = null; });
@@ -360,14 +360,38 @@
             aiResult = { image: person, ids: pieces.map((x) => x.id) }; st.remove(); btn.disabled = false; drawAi();
           } catch (e) { st.remove(); btn.disabled = false; aiBox.appendChild(h('p', { class: 'small', role: 'alert', style: { color: 'var(--danger)' } }, e && e.message ? e.message : 'The try-on could not be made. Try again.')); }
         }
+        /* ----- animate: the server sends one still of the look to a video model and a short clip comes back ----- */
+        async function runAnimate(btn) {
+          if (!(p.settings || {}).animateConsent) { const ok = await W.ui.confirm('Animate this look', 'This picture of you is sent through this app\'s server to an AI video service, which returns a short clip of you moving in the outfit. It takes a few minutes and each clip is charged to the app. The face or clothes can change slightly in the video.', 'Agree and animate'); if (!ok) return;
+            try { await W.store.saveProfile({ settings: Object.assign({}, profile().settings || {}, { animateConsent: W.today() }) }); } catch (e) { return; } }
+          btn.disabled = true; const st = h('div', { role: 'status' }, W.ui.spinner('Sending the picture')); aiBox.appendChild(st);
+          const fail = (msg) => { st.remove(); btn.disabled = false; aiBox.appendChild(h('p', { class: 'small', role: 'alert', style: { color: 'var(--danger)' } }, msg)); };
+          try { let image = aiResult ? aiResult.image : null;
+            if (!image) image = poseOk() && wearCanvas.width > 8 ? wearCanvas.toDataURL('image/jpeg', 0.9) : await W.img.dataUrl((p.bodyPhotos || [])[0], 1280);
+            const r = await fetch(W.apiBase + 'animate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ image }) }); const j = await r.json().catch(() => ({}));
+            if (!r.ok || !j.job) return fail(j.error || 'The video could not be started. Try again.');
+            st.textContent = ''; st.appendChild(W.ui.spinner('Making your video. This usually takes a few minutes; you can keep this screen open.'));
+            for (let i = 0; i < 150; i++) { await new Promise((res) => setTimeout(res, 4000)); if (!alive) return;
+              const s = await fetch(W.apiBase + 'animate/' + encodeURIComponent(j.job), { cache: 'no-store' }); const sj = await s.json().catch(() => ({}));
+              if (!s.ok) return fail(sj.error || 'The video service did not answer. Try again.');
+              if (sj.status === 'completed' && typeof sj.video === 'string' && /^(https:\/\/|data:video\/)/.test(sj.video)) { aiVideo = sj.video; st.remove(); btn.disabled = false; drawAi(); return; }
+              if (sj.status === 'failed') return fail(sj.reason || 'The video could not be made. Try again.'); }
+            fail('The video is taking too long. Try again later.');
+          } catch (e) { fail('The video could not be made. Check your connection and try again.'); }
+        }
         function drawAi() {
-          aiBox.textContent = ''; if (!W.tryonApi || !src) return;
+          aiBox.textContent = ''; if ((!W.tryonApi && !W.animateApi) || !src) return;
+          if (aiVideo) { aiBox.appendChild(h('div', { class: 'tryon-you' }, h('video', { src: aiVideo, controls: true, loop: true, playsinline: true, autoplay: true, muted: true, 'aria-label': 'Video of you in this outfit', style: { width: '100%', display: 'block' } })));
+            aiBox.appendChild(h('p', { class: 'small muted' }, 'Made by an AI video model from one picture. The file is kept by the video service for about a week, so save it if you want to keep it.'));
+            aiBox.appendChild(h('div', { class: 'row' }, /^https:/.test(aiVideo) ? h('a', { class: 'btn btn-primary', href: aiVideo, target: '_blank', rel: 'noopener', download: 'wearly-look.mp4' }, W.ui.icon('download', 18), 'Open or save video') : null, W.ui.btn('Close video', () => { aiVideo = null; drawAi(); }, { cls: 'btn-sm' }))); }
+          const animateBtn = W.animateApi ? W.ui.btn(aiVideo ? 'Animate again' : 'Animate this look', (e) => runAnimate(e.currentTarget), { cls: 'btn-sm', icon: 'rotate' }) : null;
+          if (!W.tryonApi) { if (!aiVideo) aiBox.appendChild(h('div', { class: 'row' }, animateBtn, h('span', { class: 'small muted', style: { flex: '1 1 180px' } }, 'Makes a ' + W.animateApi.seconds + '-second video of you from the picture below.'))); else aiBox.appendChild(h('div', { class: 'row' }, animateBtn)); return; }
           if (aiResult) { aiBox.appendChild(h('div', { class: 'tryon-you' }, h('img', { src: aiResult.image, alt: 'AI try-on: you wearing the chosen pieces', style: { minHeight: '0', height: 'auto' } })));
             aiBox.appendChild(h('p', { class: 'small muted' }, 'Made by an AI try-on model from your photo and the photos of ' + aiResult.ids.length + (aiResult.ids.length === 1 ? ' piece' : ' pieces') + (W.tryonApi.test ? '. Test mode: the server returned your photo unchanged.' : '. It can get patterns, logos and fit wrong.')));
             aiBox.appendChild(h('div', { class: 'row' }, W.ui.btn('Save this look', async (e) => { const b = e.currentTarget; b.disabled = true; try { const blob = await (await fetch(aiResult.image)).blob(); const ref = await W.img.save(blob, 1280);
                 await W.store.put('outfits', { name: 'Try-on ' + W.fmtDate(W.today()), itemIds: SLOT_KEYS.map((k) => sel[k]).filter(Boolean), occasion: '', source: 'manual', photo: ref }); W.ui.toast('Look saved to your outfits'); } catch (err) { b.disabled = false; } }, { primary: true, icon: 'star' }),
-              W.ui.btn('Try again', (e) => runAi(e.currentTarget), { cls: 'btn-sm', icon: 'spark' }), W.ui.btn('Back to my photo', () => { aiResult = null; drawAi(); }, { cls: 'btn-sm' }))); }
-          else aiBox.appendChild(h('div', { class: 'row' }, W.ui.btn('Try on with AI', (e) => runAi(e.currentTarget), { primary: true, icon: 'spark' }), h('span', { class: 'small muted', style: { flex: '1 1 180px' } }, 'Re-draws your photo wearing the pieces you picked.')));
+              W.ui.btn('Try again', (e) => runAi(e.currentTarget), { cls: 'btn-sm', icon: 'spark' }), animateBtn, W.ui.btn('Back to my photo', () => { aiResult = null; aiVideo = null; drawAi(); }, { cls: 'btn-sm' }))); }
+          else aiBox.appendChild(h('div', { class: 'row' }, W.ui.btn('Try on with AI', (e) => runAi(e.currentTarget), { primary: true, icon: 'spark' }), animateBtn, h('span', { class: 'small muted', style: { flex: '1 1 180px' } }, 'Re-draws your photo wearing the pieces you picked.')));
         }
         const changePhoto = W.ui.btn('Change photo', (e) => addPhoto(e.currentTarget), { cls: 'btn-sm' });
         const you = !src ? h('div', { class: 'tryon-you tryon-you-empty' }, h('h3', {}, 'Add your photo'), h('p', { class: 'small muted' }, 'One full-length photo of you, facing the camera. Every piece you pick is then worn on this photo.'), W.ui.btn('Choose photo', (e) => addPhoto(e.currentTarget), { primary: true, icon: 'cam' }))

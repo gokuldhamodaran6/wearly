@@ -219,7 +219,7 @@
     /* AI try-on is offered only where the app is served by its own server (see server/README.md) */
     /* the try-on backend: this app's own server at api/, or a backend address handed over by the hosting page (?api=https://name.convex.site) */
     W.apiBase = 'api/'; try { const q = new URLSearchParams(location.search).get('api'); if (q && /^https:\/\/[a-z0-9-]+\.convex\.site$/.test(q)) W.apiBase = q + '/'; } catch (e) { /* keep the default */ }
-    W.tryonApi = null; if (!(window.claude && window.claude.use)) { try { const r = await withTimeout(fetch(W.apiBase + 'health', { cache: 'no-store' }), 6000); if (r.ok) { const j = await r.json(); if (j && j.tryon) W.tryonApi = { test: !!j.test, multi: !!j.multi }; if (j && j.ai && !sample) { /* AI through this app's own server */
+    W.tryonApi = null; W.animateApi = null; if (!(window.claude && window.claude.use)) { try { const r = await withTimeout(fetch(W.apiBase + 'health', { cache: 'no-store' }), 6000); if (r.ok) { const j = await r.json(); if (j && j.tryon) W.tryonApi = { test: !!j.test, multi: !!j.multi }; W.animateApi = (j && j.animate) ? { seconds: j.animateSeconds || 5 } : null; if (j && j.ai && !sample) { /* AI through this app's own server */
         const toUrl = (b) => new Promise((res, rej) => { const fr = new FileReader(); fr.onload = () => res(fr.result); fr.onerror = rej; fr.readAsDataURL(b); });
         const call = async (input, o, json) => { const prompt = typeof input === 'string' ? input : (input || []).map((m) => (m.role === 'assistant' ? 'Assistant: ' : 'User: ') + m.content).join('\n\n');
           const images = []; for (const b of ((o && o.images) || [])) images.push(await toUrl(b));

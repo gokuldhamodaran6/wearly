@@ -19,6 +19,15 @@ const ANTHROPIC_MODEL = process.env.ANTHROPIC_MODEL || 'claude-haiku-5-5';
 const AI_PROVIDER = (process.env.AI_PROVIDER || (GEMINI_KEY ? 'gemini' : ANTHROPIC_KEY ? 'anthropic' : 'none')).toLowerCase();   // gemini | anthropic | mock | none
 const AI_DAILY_CAP = Number(process.env.AI_DAILY_CAP) || 1000;
 const AI_PER_IP_HOUR = Number(process.env.AI_PER_IP_HOUR) || 60;
+const HF_ID = process.env.HIGGSFIELD_KEY_ID || '';
+const HF_SECRET = process.env.HIGGSFIELD_KEY_SECRET || '';
+const HF_BASE = (process.env.HIGGSFIELD_BASE || 'https://api.higgsfield.ai').replace(/\/$/, '');
+const HF_MODEL = (process.env.HIGGSFIELD_MODEL || 'wan/v2.6/image-to-video').replace(/^\//, '');
+const HF_DURATION = Number(process.env.HIGGSFIELD_DURATION) || 5;
+const HF_RESOLUTION = process.env.HIGGSFIELD_RESOLUTION || '720p';
+const ANIMATE_PROVIDER = (process.env.ANIMATE_PROVIDER || (HF_ID && HF_SECRET ? 'higgsfield' : 'none')).toLowerCase();   // higgsfield | mock | none
+const ANIMATE_DAILY_CAP = Number(process.env.ANIMATE_DAILY_CAP) || 30;
+const ANIMATE_PER_IP_HOUR = Number(process.env.ANIMATE_PER_IP_HOUR) || 5;
 const DAILY_CAP = Number(process.env.TRYON_DAILY_CAP) || 200;          // total generations per day, a cost guard
 const PER_IP_HOUR = Number(process.env.TRYON_PER_IP_HOUR) || 20;
 const MAX_BODY = 30 * 1024 * 1024;
@@ -73,6 +82,39 @@ async function askAi(prompt, images, wantJson) {
 }
 const aiReady = () => AI_PROVIDER === 'mock' || (AI_PROVIDER === 'gemini' && !!GEMINI_KEY) || (AI_PROVIDER === 'anthropic' && !!ANTHROPIC_KEY);
 
+/* ---------- animation: a still of the look becomes a short video (Higgsfield image-to-video) ---------- */
+const jobs = new Map(); const anHits = new Map(); let anDay = '', anCount = 0;
+function allowAnimate(ip) {
+  const today = new Date().toISOString().slice(0, 10); if (today !== anDay) { anDay = today; anCount = 0; }
+  if (anCount >= ANIMATE_DAILY_CAP) return 'The daily video limit for this app has been reached. Try again tomorrow.';
+  const now = Date.now(); const list = (anHits.get(ip) || []).filter((t) => now - t < 3600000);
+  if (list.length >= ANIMATE_PER_IP_HOUR) return 'You have reached the hourly video limit. Try again later.';
+  list.push(now); anHits.set(ip, list); anCount++; return null;
+}
+const hfAuth = () => ({ Authorization: 'Key ' + HF_ID + ':' + HF_SECRET });
+async function animateStart(image, prompt) {
+  if (ANIMATE_PROVIDER === 'mock') return { mock: Date.now() };
+  const m = /^data:(image\/[a-z]+);base64,(.+)$/.exec(image); const type = m[1] === 'image/jpg' ? 'image/jpeg' : m[1];
+  const up = await fetch(HF_BASE + '/files/generate-upload-url', { method: 'POST', headers: Object.assign({ 'Content-Type': 'application/json' }, hfAuth()), body: JSON.stringify({ content_type: type }) });
+  if (!up.ok) throw new Error('upload address refused (' + up.status + '): ' + (await up.text()).slice(0, 200));
+  const u = await up.json(); if (!u.upload_url || !u.public_url) throw new Error('no upload address');
+  const put = await fetch(u.upload_url, { method: 'PUT', headers: Object.assign({ 'Content-Type': type }, u.upload_headers || {}), body: Buffer.from(m[2], 'base64') });   /* no API key sent to storage */
+  if (!put.ok) throw new Error('photo upload failed (' + put.status + ')');
+  const sub = await fetch(HF_BASE + '/' + HF_MODEL, { method: 'POST', headers: Object.assign({ 'Content-Type': 'application/json' }, hfAuth()), body: JSON.stringify({ prompt, image_url: u.public_url, duration: HF_DURATION, resolution: HF_RESOLUTION }) });
+  if (!sub.ok) throw new Error('video request refused (' + sub.status + '): ' + (await sub.text()).slice(0, 300));
+  const j = await sub.json(); if (!j.status_url) throw new Error('no status address'); return { statusUrl: j.status_url };
+}
+async function animateStatus(job) {
+  if (job.mock) return Date.now() - job.mock > 1500 ? { status: 'completed', video: 'data:video/mp4;base64,AAAA' } : { status: 'in_progress' };
+  if (job.statusUrl.indexOf(HF_BASE + '/') !== 0) throw new Error('unexpected status address');
+  const r = await fetch(job.statusUrl, { headers: hfAuth() }); if (!r.ok) throw new Error('status refused (' + r.status + ')'); const j = await r.json();
+  if (j.status === 'completed') { const url = j.video && j.video.url; if (!url || !/^https:\/\//.test(url)) throw new Error('no video in the result'); return { status: 'completed', video: url }; }
+  if (j.status === 'queued' || j.status === 'in_progress') return { status: 'in_progress' };
+  return { status: 'failed', reason: j.status === 'nsfw' ? 'The video service declined this image.' : 'The video could not be made.' };
+}
+const animateReady = () => ANIMATE_PROVIDER === 'mock' || (ANIMATE_PROVIDER === 'higgsfield' && !!HF_ID && !!HF_SECRET);
+const ANIMATE_PROMPT = 'The person in the photo slowly turns a little to each side and shifts their weight naturally to show the outfit, like a fitting-room mirror check. Keep the same face, the same clothes with the same colours and logos, and the same background. Steady camera, soft natural light, realistic movement.';
+
 /* ---------- providers ---------- */
 const CATEGORY = { top: 'tops', layer: 'tops', bottom: 'bottoms', dress: 'one-pieces' };
 async function falTryOn(person, garment, slot) {
@@ -125,7 +167,7 @@ async function tryOn(person, garments, slot) {
 
 /* ---------- routes ---------- */
 async function api(req, res, url) {
-  if (url.pathname === '/api/health' && req.method === 'GET') return send(res, 200, { ok: true, tryon: PROVIDER === 'fal' ? !!FAL_KEY : PROVIDER === 'pruna' ? !!PRUNA_KEY : PROVIDER === 'mock', provider: PROVIDER, multi: PROVIDER === 'pruna' || PROVIDER === 'mock', test: PROVIDER === 'mock', ai: aiReady(), vision: aiReady() });
+  if (url.pathname === '/api/health' && req.method === 'GET') return send(res, 200, { ok: true, tryon: PROVIDER === 'fal' ? !!FAL_KEY : PROVIDER === 'pruna' ? !!PRUNA_KEY : PROVIDER === 'mock', provider: PROVIDER, multi: PROVIDER === 'pruna' || PROVIDER === 'mock', test: PROVIDER === 'mock', ai: aiReady(), vision: aiReady(), animate: animateReady(), animateSeconds: HF_DURATION });
   if (url.pathname === '/api/ai' && req.method === 'POST') {
     const origin = req.headers.origin; if (origin && new URL(origin).host !== req.headers.host) return send(res, 403, { error: 'This endpoint only serves this app.' });
     if (!aiReady()) return send(res, 503, { error: 'AI features are not set up on this server yet.' });
@@ -135,6 +177,21 @@ async function api(req, res, url) {
     const refused = allowAi(ipOf(req)); if (refused) return send(res, 429, { error: refused });
     try { return send(res, 200, { text: await askAi(prompt, images, !!body.json) }); }
     catch (e) { console.error('[ai]', e.message); return send(res, e.code === 429 ? 429 : e.code === 503 ? 503 : 502, { error: e.code === 429 ? 'The AI service is busy or over its free limit. Try again in a minute.' : 'The AI service could not answer. Try again.' }); }
+  }
+  if (url.pathname === '/api/animate' && req.method === 'POST') {
+    const origin = req.headers.origin; if (origin && new URL(origin).host !== req.headers.host) return send(res, 403, { error: 'This endpoint only serves this app.' });
+    if (!animateReady()) return send(res, 503, { error: 'Video is not set up on this server yet.' });
+    let body; try { body = await readJson(req); } catch (e) { return send(res, e.code || 400, { error: e.code === 413 ? 'That picture is too large.' : 'The request could not be read.' }); }
+    if (!isImageDataUrl(body.image)) return send(res, 400, { error: 'Send one picture as JPEG, PNG or WebP.' });
+    const refused = allowAnimate(ipOf(req)); if (refused) return send(res, 429, { error: refused });
+    try { const job = await animateStart(body.image, ANIMATE_PROMPT); const id = require('crypto').randomBytes(12).toString('hex'); job.at = Date.now(); jobs.set(id, job);
+      for (const [k, v] of jobs) if (Date.now() - v.at > 3600000) jobs.delete(k); return send(res, 200, { job: id }); }
+    catch (e) { console.error('[animate]', e.message); return send(res, 502, { error: 'The video service could not start this video. Try again.' }); }
+  }
+  if (url.pathname.indexOf('/api/animate/') === 0 && req.method === 'GET') {
+    const job = jobs.get(url.pathname.slice('/api/animate/'.length)); if (!job) return send(res, 404, { error: 'That video request was not found. Start it again.' });
+    try { const st = await animateStatus(job); if (st.status !== 'in_progress') jobs.delete(url.pathname.slice('/api/animate/'.length)); return send(res, 200, st); }
+    catch (e) { console.error('[animate]', e.message); return send(res, 502, { error: 'The video service did not answer. Try again.' }); }
   }
   if (url.pathname === '/api/tryon' && req.method === 'POST') {
     const origin = req.headers.origin; if (origin && new URL(origin).host !== req.headers.host) return send(res, 403, { error: 'This endpoint only serves this app.' });

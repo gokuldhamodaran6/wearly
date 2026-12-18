@@ -23,6 +23,10 @@ Serves the Wearly web app and runs AI try-on: the app sends your photo and a gar
 | `GEMINI_MODEL` | Gemini model id. | `gemini-flash-latest` |
 | `ANTHROPIC_API_KEY` | Used for the same features when no Gemini key is set. | none |
 | `AI_DAILY_CAP`, `AI_PER_IP_HOUR` | Limits on AI requests. | 1000, 60 |
+| `HIGGSFIELD_KEY_ID`, `HIGGSFIELD_KEY_SECRET` | The two parts of a Higgsfield API key. Setting both turns on "Animate this look" (a short video from one picture). | none |
+| `HIGGSFIELD_MODEL` | Image-to-video model path on api.higgsfield.ai. | `wan/v2.6/image-to-video` |
+| `HIGGSFIELD_DURATION`, `HIGGSFIELD_RESOLUTION` | Clip length in seconds (5, 10 or 15) and size (`480p`, `720p`, `1080p`). | 5, `720p` |
+| `ANIMATE_DAILY_CAP`, `ANIMATE_PER_IP_HOUR` | Limits on videos, a cost guard. | 30, 5 |
 | `TRYON_DAILY_CAP` | Most try-on images per day across all users. A cost guard. | 200 |
 | `TRYON_PER_IP_HOUR` | Most try-on images per visitor per hour. | 20 |
 | `PORT` | Port to listen on. | 3000 |
@@ -34,6 +38,8 @@ Serves the Wearly web app and runs AI try-on: the app sends your photo and a gar
 3. Add `PRUNA_KEY` (or `FAL_KEY`) under Environment. Never put the key in the code.
 
 ## Not verified yet
+
+- The Higgsfield call follows their documentation (presigned upload, `POST /wan/v2.6/image-to-video` with `prompt`, `image_url`, `duration`, `resolution`, then polling `status_url` for `video.url`). It was tested only against a local stand-in. Other models take different fields: check the model's page before changing `HIGGSFIELD_MODEL`.
 
 - The Pruna call follows their documentation page for P-Image-Try-On (upload to `/v1/files`, then `POST /v1/predictions` with headers `apikey`, `Model: p-image-try-on`, `Try-Sync: true`). That page does not document the response or the upload reply, so `prunaTryOn` looks for the result image in the usual places. It was tested only against a local stand-in, not the live service.
 
